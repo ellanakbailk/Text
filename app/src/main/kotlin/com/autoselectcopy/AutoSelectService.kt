@@ -8,7 +8,6 @@ import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.view.accessibility.AccessibilityWindowInfo
 import java.util.ArrayDeque
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -153,7 +152,7 @@ class AutoSelectService : AccessibilityService() {
         copy.recycle()
 
         val windowId = selectAll.windowId.takeIf {
-            it != AccessibilityWindowInfo.UNDEFINED_WINDOW_ID
+            it != UNDEFINED_WINDOW_ID
         } ?: fallbackWindowId
         return ToolbarAction(windowId, selectAll)
     }
@@ -271,5 +270,7 @@ class AutoSelectService : AccessibilityService() {
 
         private const val CLICK_DELAY_MS = 150L
         private const val ACTION_THROTTLE_MS = 700L
+        /** AccessibilityWindowInfo.UNDEFINED_WINDOW_ID is hidden from the SDK. */
+        private const val UNDEFINED_WINDOW_ID = -1
     }
 }
