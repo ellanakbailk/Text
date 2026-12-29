@@ -8,42 +8,52 @@ import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import java.util.ArrayDeque
+import java.util.Collections
+import java.util.IdentityHashMap
 
 /**
- * Background Accessibility Service that watches the screen for the system's
- * floating text-selection toolbar.
+ * Background Accessibility Service that watches for the system's floating
+ * text-selection toolbar.
  *
- * When the automatic mode is enabled and the toolbar appears, the service:
- *   1. Finds and clicks the node labelled "Pilih semua" / "Select all".
- *   2. Waits a short moment (~150 ms).
- *   3. Finds and clicks the node labelled "Salin" / "Copy".
- *
- * When the automatic mode is disabled, the service does nothing, so the user can
- * adjust the selection handles manually and use the built-in menu (Copy, Share, …)
- * exactly as they normally would.
+ * When automatic mode is enabled, the service clicks "Pilih semua"/"Select all",
+ * waits 150 ms, and then clicks "Salin"/"Copy". In manual mode it never clicks.
  */
 class AutoSelectService : AccessibilityService() {
 
     private lateinit var handler: Handler
     private lateinit var prefs: SharedPreferences
 
-    /** Simple throttle so we don't react to every content-changed event. */
+    /** Prevents repeated events from starting duplicate automatic actions. */
     private var lastActionTimeMs = 0L
+
+    private data class ToolbarAction(
+        val windowId: Int?,
+        val selectAll: AccessibilityNodeInfo
+    )
+
+    /** Cancel a pending click whenever the user changes the mode. */
+    private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == KEY_AUTO_MODE) {
+            if (::handler.isInitialized) handler.removeCallbacksAndMessages(null)
+            lastActionTimeMs = 0L
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         handler = Handler(Looper.getMainLooper())
         prefs = getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        prefs.registerOnSharedPreferenceChangeListener(preferenceListener)
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        // Build on top of the configuration declared in the XML meta-data so we
-        // keep the description, package filter, etc.
         val info = this.serviceInfo ?: AccessibilityServiceInfo()
         info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED or
             AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED or
             AccessibilityEvent.TYPE_VIEW_CONTEXT_CLICKED
         info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
@@ -56,54 +66,44 @@ class AutoSelectService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || !isAutoModeEnabled()) return
 
-        val root = rootInActiveWindow ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastActionTimeMs < ACTION_THROTTLE_MS) return
+
+        val toolbar = findToolbar() ?: return
         try {
-            val now = System.currentTimeMillis()
-            if (now - lastActionTimeMs < ACTION_THROTTLE_MS) return
-
-            // A selection toolbar exposes both actions. Requiring both labels
-            // avoids clicking an unrelated "Select all" item elsewhere on screen.
-            val selectAll = findActionableNode(root, LABELS_SELECT_ALL) ?: return
-            val copy = findActionableNode(root, LABELS_COPY) ?: return
-            if (!selectAll.isVisibleToUser || !copy.isVisibleToUser) return
-
-            // 1) Locate and press "Pilih semua" / "Select all" only after the
-            // system confirms that the click was performed.
-            if (!selectAll.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
+            // Do not schedule Copy unless Select all was actually clicked.
+            if (!toolbar.selectAll.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
             lastActionTimeMs = now
 
-            // 2) Short pause, then find "Salin" / "Copy" again because the
-            // toolbar may have rebuilt its accessibility nodes after the click.
+            val windowId = toolbar.windowId
             handler.postDelayed({
-                // The user may have switched to manual mode during the delay.
-                // Never perform an automatic click in that case.
+                // This check is required in addition to cancelling on preference
+                // changes: manual mode must never result in an automatic click.
                 if (!isAutoModeEnabled()) return@postDelayed
 
-                val currentRoot = rootInActiveWindow ?: return@postDelayed
+                // Search the same window, not whichever app happens to be active
+                // 150 ms later.
+                val copy = findCopy(windowId) ?: return@postDelayed
                 try {
-                    val currentCopy = findActionableNode(currentRoot, LABELS_COPY)
-                        ?: return@postDelayed
-                    if (currentCopy.isVisibleToUser &&
-                        currentCopy.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    ) {
+                    if (copy.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                         lastActionTimeMs = System.currentTimeMillis()
                     }
                 } finally {
-                    currentRoot.recycle()
+                    copy.recycle()
                 }
             }, CLICK_DELAY_MS)
         } finally {
-            root.recycle()
+            toolbar.selectAll.recycle()
         }
     }
 
     override fun onInterrupt() {
-        // Nothing required.
+        if (::handler.isInitialized) handler.removeCallbacksAndMessages(null)
     }
 
     override fun onDestroy() {
-        // Do not let a delayed automatic click outlive the service.
         if (::handler.isInitialized) handler.removeCallbacksAndMessages(null)
+        if (::prefs.isInitialized) prefs.unregisterOnSharedPreferenceChangeListener(preferenceListener)
         super.onDestroy()
     }
 
@@ -111,59 +111,165 @@ class AutoSelectService : AccessibilityService() {
         prefs.getBoolean(KEY_AUTO_MODE, false)
 
     /**
+     * Finds a selection toolbar in any accessible window. Floating toolbars can
+     * be separate windows, so looking only at rootInActiveWindow is insufficient.
+     */
+    private fun findToolbar(): ToolbarAction? {
+        for (window in windows) {
+            val root = window.root ?: continue
+            try {
+                val action = findToolbarInRoot(root, window.id)
+                if (action != null) return action
+            } finally {
+                root.recycle()
+            }
+        }
+
+        // Fallback for systems that do not expose the active window in getWindows().
+        val activeRoot = rootInActiveWindow ?: return null
+        try {
+            return findToolbarInRoot(activeRoot, activeRoot.windowId)
+        } finally {
+            activeRoot.recycle()
+        }
+    }
+
+    /** Requires both toolbar labels in the same window before clicking anything. */
+    private fun findToolbarInRoot(
+        root: AccessibilityNodeInfo,
+        fallbackWindowId: Int?
+    ): ToolbarAction? {
+        val selectAll = findActionableNode(root, LABELS_SELECT_ALL) ?: return null
+        val copy = findActionableNode(root, LABELS_COPY) ?: run {
+            selectAll.recycle()
+            return null
+        }
+
+        if (!selectAll.isVisibleToUser || !copy.isVisibleToUser) {
+            selectAll.recycle()
+            copy.recycle()
+            return null
+        }
+        copy.recycle()
+
+        val windowId = selectAll.windowId.takeIf {
+            it != AccessibilityWindowInfo.UNDEFINED_WINDOW_ID
+        } ?: fallbackWindowId
+        return ToolbarAction(windowId, selectAll)
+    }
+
+    /** Finds Copy only in the window where Select all was clicked. */
+    private fun findCopy(windowId: Int?): AccessibilityNodeInfo? {
+        if (windowId != null) {
+            for (window in windows) {
+                if (window.id != windowId) continue
+                val root = window.root ?: continue
+                try {
+                    val copy = findCopyInRoot(root)
+                    if (copy != null) return copy
+                } finally {
+                    root.recycle()
+                }
+            }
+        }
+
+        val activeRoot = rootInActiveWindow ?: return null
+        try {
+            if (windowId != null && activeRoot.windowId != windowId) return null
+            return findCopyInRoot(activeRoot)
+        } finally {
+            activeRoot.recycle()
+        }
+    }
+
+    private fun findCopyInRoot(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val copy = findActionableNode(root, LABELS_COPY) ?: return null
+        if (!copy.isVisibleToUser) {
+            copy.recycle()
+            return null
+        }
+        return copy
+    }
+
+    /**
      * Walks the view tree looking for a node whose text or content description
-     * matches one of [labels] (case-insensitive). Prefers a node that is itself
-     * clickable, otherwise walks up to the nearest clickable ancestor (the actual
-     * toolbar button often wraps a non-clickable label node).
+     * matches [labels] case-insensitively. Prefers a clickable node, then a
+     * clickable ancestor. The returned node is a copy, so callers can safely
+     * recycle the root after the search.
      */
     private fun findActionableNode(
         root: AccessibilityNodeInfo,
         labels: List<String>
     ): AccessibilityNodeInfo? {
-        val matches = ArrayDeque<AccessibilityNodeInfo>()
         val stack = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
+        val matches = ArrayDeque<AccessibilityNodeInfo>()
+        val temporaryNodes = Collections.newSetFromMap(
+            IdentityHashMap<AccessibilityNodeInfo, Boolean>()
+        )
 
-        while (stack.isNotEmpty()) {
-            val node = stack.removeFirst()
-            val text = (node.text?.toString() ?: node.contentDescription?.toString())
-                ?.lowercase()
-                ?.trim()
-            if (text != null && labels.any { it == text }) {
-                matches.addLast(node)
-            }
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { stack.addLast(it) }
-            }
-        }
+        try {
+            while (stack.isNotEmpty()) {
+                val node = stack.removeFirst()
+                val text = (node.text?.toString() ?: node.contentDescription?.toString())
+                    ?.lowercase()
+                    ?.trim()
+                if (text != null && labels.any { it == text }) {
+                    matches.addLast(node)
+                }
 
-        // Priority 1: a node that is itself clickable.
-        for (n in matches) {
-            if (n.isClickable) return n
-        }
-        // Priority 2: the nearest clickable ancestor.
-        for (n in matches) {
-            var parent = n.parent
-            while (parent != null) {
-                if (parent.isClickable) return parent
-                parent = parent.parent
+                for (i in 0 until node.childCount) {
+                    val child = node.getChild(i)
+                    if (child != null && child !== root) {
+                        temporaryNodes.add(child)
+                        stack.addLast(child)
+                    }
+                }
             }
+
+            var result: AccessibilityNodeInfo? = null
+
+            // Priority 1: a node that is itself clickable.
+            for (node in matches) {
+                if (node.isClickable) {
+                    result = AccessibilityNodeInfo(node)
+                    break
+                }
+            }
+
+            // Priority 2: the nearest clickable ancestor.
+            if (result == null) {
+                for (node in matches) {
+                    var parent = node.parent
+                    while (parent != null) {
+                        if (parent !== root) temporaryNodes.add(parent)
+                        if (parent.isClickable) {
+                            result = AccessibilityNodeInfo(parent)
+                            break
+                        }
+                        parent = parent.parent
+                    }
+                    if (result != null) break
+                }
+            }
+
+            // Fallback: return the matched node even if it is not clickable.
+            if (result == null) {
+                matches.firstOrNull()?.let { result = AccessibilityNodeInfo(it) }
+            }
+            return result
+        } finally {
+            for (node in temporaryNodes) node.recycle()
         }
-        // Fallback: return the matched node even if not clickable.
-        return matches.firstOrNull()
     }
 
     companion object {
         const val PREF_NAME = "autoselect_prefs"
         const val KEY_AUTO_MODE = "auto_mode"
 
-        /** Case-insensitive button labels we look for. */
         private val LABELS_SELECT_ALL = listOf("pilih semua", "select all")
         private val LABELS_COPY = listOf("salin", "copy")
 
-        /** Delay between pressing "Select all" and "Copy". */
         private const val CLICK_DELAY_MS = 150L
-
-        /** Minimum gap between two automatic actions, to avoid spamming. */
         private const val ACTION_THROTTLE_MS = 700L
     }
 }
