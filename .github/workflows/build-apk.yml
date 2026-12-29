@@ -35,11 +35,11 @@ jobs:
       - name: Build debug APK
         run: |
           set +e
-          output="$(./gradlew assembleDebug --no-daemon --stacktrace 2>&1)"
+          output="$(./gradlew assembleDebug --no-daemon 2>&1)"
           status=$?
           printf '%s\n' "$output"
           if [ "$status" -ne 0 ]; then
-            summary="$(printf '%s\n' "$output" | tail -n 80 | tr -d '\r' | tr '\n' ' ' | sed 's/%/%%/g' | cut -c1-12000)"
+            summary="$(printf '%s\n' "$output" | tail -n 120 | tr -d '\r' | tr '\n' ' ' | sed 's/%/%%/g' | cut -c1-12000)"
             echo "::error::Gradle build failed (exit $status): $summary"
           fi
           exit "$status"
