@@ -43,7 +43,9 @@ class AutoSelectService : AccessibilityService() {
         // keep the description, package filter, etc.
         val info = this.serviceInfo ?: AccessibilityServiceInfo()
         info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED or
+            AccessibilityEvent.TYPE_VIEW_CONTEXT_CLICKED
         info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
         info.flags = info.flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         info.notificationTimeout = 100
@@ -52,30 +54,42 @@ class AutoSelectService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
-
-        // Manual mode: never auto-click anything.
-        if (!prefs.getBoolean(KEY_AUTO_MODE, false)) return
+        if (event == null || !isAutoModeEnabled()) return
 
         val root = rootInActiveWindow ?: return
         try {
-            // 1) Locate and press "Pilih semua" / "Select all".
-            val selectAll = findActionableNode(root, LABELS_SELECT_ALL) ?: return
-
             val now = System.currentTimeMillis()
             if (now - lastActionTimeMs < ACTION_THROTTLE_MS) return
+
+            // A selection toolbar exposes both actions. Requiring both labels
+            // avoids clicking an unrelated "Select all" item elsewhere on screen.
+            val selectAll = findActionableNode(root, LABELS_SELECT_ALL) ?: return
+            val copy = findActionableNode(root, LABELS_COPY) ?: return
+            if (!selectAll.isVisibleToUser || !copy.isVisibleToUser) return
+
+            // 1) Locate and press "Pilih semua" / "Select all" only after the
+            // system confirms that the click was performed.
+            if (!selectAll.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
             lastActionTimeMs = now
 
-            selectAll.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-
-            // 2) Short pause, then locate and press "Salin" / "Copy".
+            // 2) Short pause, then find "Salin" / "Copy" again because the
+            // toolbar may have rebuilt its accessibility nodes after the click.
             handler.postDelayed({
-                val r = rootInActiveWindow
-                r?.let {
-                    val copy = findActionableNode(it, LABELS_COPY)
-                    copy?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    lastActionTimeMs = System.currentTimeMillis()
-                    it.recycle()
+                // The user may have switched to manual mode during the delay.
+                // Never perform an automatic click in that case.
+                if (!isAutoModeEnabled()) return@postDelayed
+
+                val currentRoot = rootInActiveWindow ?: return@postDelayed
+                try {
+                    val currentCopy = findActionableNode(currentRoot, LABELS_COPY)
+                        ?: return@postDelayed
+                    if (currentCopy.isVisibleToUser &&
+                        currentCopy.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    ) {
+                        lastActionTimeMs = System.currentTimeMillis()
+                    }
+                } finally {
+                    currentRoot.recycle()
                 }
             }, CLICK_DELAY_MS)
         } finally {
@@ -86,6 +100,15 @@ class AutoSelectService : AccessibilityService() {
     override fun onInterrupt() {
         // Nothing required.
     }
+
+    override fun onDestroy() {
+        // Do not let a delayed automatic click outlive the service.
+        if (::handler.isInitialized) handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    private fun isAutoModeEnabled(): Boolean =
+        prefs.getBoolean(KEY_AUTO_MODE, false)
 
     /**
      * Walks the view tree looking for a node whose text or content description
