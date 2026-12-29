@@ -1,0 +1,16 @@
+<resources>
+    <string name="app_name">AutoSelectCopy</string>
+    <string name="accessibility_service_label">AutoSelectCopy</string>
+    <string name="accessibility_service_description">Secara otomatis memilih seluruh teks lalu menyalinnya ke clipboard ketika menu seleksi teks muncul.</string>
+
+    <string name="title_auto_mode">Mode Otomatis (Pilih Semua &amp; Salin)</string>
+    <string name="summary_auto_mode">Aktifkan untuk otomatis menekan \"Pilih semua\" lalu \"Salin\" saat menu seleksi teks tampil.</string>
+
+    <string name="status_service_enabled">Layanan Aksesibilitas: AKTIF</string>
+    <string name="status_service_disabled">Layanan Aksesibilitas: BELUM AKTIF</string>
+
+    <string name="button_open_settings">Buka Pengaturan Aksesibilitas</string>
+
+    <string name="toast_auto_on">Mode Otomatis diaktifkan</string>
+    <string name="toast_auto_off">Mode Otomatis dimatikan (seleksi manual)</string>
+</resources>
