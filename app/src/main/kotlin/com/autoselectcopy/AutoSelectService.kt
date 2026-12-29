@@ -47,8 +47,7 @@ class AutoSelectService : AccessibilityService() {
         info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
         info.flags = info.flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         info.notificationTimeout = 100
-        // Required so we can read rootInActiveWindow.
-        info.canRetrieveWindowContent = true
+        // Window-content retrieval is enabled in accessibility_service_config.xml.
         this.serviceInfo = info
     }
 
