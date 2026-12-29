@@ -2,7 +2,7 @@ name: Build Debug APK
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "arena/868d0607-text"]
   workflow_dispatch:
 
 jobs:
